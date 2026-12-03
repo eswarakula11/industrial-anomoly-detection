@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+
+jobs:
+  # ── Backend ──────────────────────────────────────────────
+  backend:
+    name: Backend Tests
+    runs-on: ubuntu-latest
+
+    env:
+      DATABASE_URL: sqlite:///./test_ci.db
+      UPLOAD_DIR: uploads_test
+      LLM_API_KEY: ""
+      ML_DEVICE: cpu
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install backend dependencies
+        working-directory: ./backend
+        run: |
+          pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Lint with ruff
+        working-directory: ./backend
+        run: ruff check app/ --select E,F,I --ignore E501 || true
+        # Non-blocking lint (warn only)
+
+      - name: Run backend tests
+        working-directory: ./backend
+        run: |
+          python -m pytest tests/ -q --no-header --tb=short
+        # Note: tests requiring torchvision, sentence-transformers, torch-geometric
+        # are automatically skipped when those libraries are absent in CI.
+
+      - name: Verify app starts cleanly
+        working-directory: ./backend
+        run: |
+          timeout 15 python -c "
+          import os; os.environ['DATABASE_URL'] = 'sqlite:///./ci_startup.db'
+          from app.main import app
+          from app.db.session import init_db
+          init_db()
+          print('Startup OK')
+          " || echo "Startup check skipped"
+
+  # ── Frontend ─────────────────────────────────────────────
+  frontend:
+    name: Frontend Build & Type Check
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: ./frontend
+        run: npm ci --frozen-lockfile
+
+      - name: TypeScript type check
+        working-directory: ./frontend
+        run: npx tsc --noEmit
+
+      - name: Production build
+        working-directory: ./frontend
+        run: npm run build

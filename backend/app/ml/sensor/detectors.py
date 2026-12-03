@@ -1,0 +1,246 @@
+"""Sensor anomaly detectors: Isolation Forest, One-Class SVM, Autoencoder, Random Forest, LSTM, GRU.
+
+Each detector follows a consistent interface: fit(X) and predict(X) → (scores, predictions).
+"""
+
+import numpy as np
+import torch
+import torch.nn as nn
+from typing import Optional
+import logging
+
+logger = logging.getLogger("industrial_ai.sensor.detectors")
+
+
+class IsolationForestDetector:
+    """Isolation Forest — unsupervised anomaly detection (default for sensor data)."""
+
+    def __init__(self, contamination: float = 0.05, random_state: int = 42):
+        from sklearn.ensemble import IsolationForest
+
+        self.model = IsolationForest(
+            contamination=contamination,
+            random_state=random_state,
+            n_estimators=100,
+        )
+        self.name = "isolation_forest"
+
+    def fit(self, X: np.ndarray) -> None:
+        """Fit on sensor data (assumes mostly normal)."""
+        self.model.fit(X)
+
+    def predict(self, X: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Predict anomaly scores and labels.
+
+        Returns:
+            scores: (n,) array of anomaly scores [0, 1] (higher = more anomalous)
+            predictions: (n,) array of 0 (normal) or 1 (anomaly)
+        """
+        raw_scores = self.model.decision_function(X)  # lower = more anomalous
+        # Normalize: negate and scale to [0, 1]
+        scores = (raw_scores - raw_scores.min()) / (raw_scores.max() - raw_scores.min() + 1e-8)
+        scores = 1 - scores  # invert so higher = more anomalous
+
+        labels = (self.model.predict(X) == -1).astype(int)  # -1 = anomaly
+        return scores, labels
+
+    def feature_importance(self) -> Optional[np.ndarray]:
+        """Return feature importance if available."""
+        return None  # Isolation Forest doesn't have direct feature importance
+
+
+class OneClassSVMDetector:
+    """One-Class SVM — unsupervised anomaly detection."""
+
+    def __init__(self, nu: float = 0.05, kernel: str = "rbf"):
+        from sklearn.svm import OneClassSVM
+
+        self.model = OneClassSVM(nu=nu, kernel=kernel, gamma="scale")
+        self.name = "one_class_svm"
+
+    def fit(self, X: np.ndarray) -> None:
+        self.model.fit(X)
+
+    def predict(self, X: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        raw_scores = self.model.decision_function(X)
+        scores = (raw_scores - raw_scores.min()) / (raw_scores.max() - raw_scores.min() + 1e-8)
+        scores = 1 - scores
+        labels = (self.model.predict(X) == -1).astype(int)
+        return scores, labels
+
+
+class AutoencoderDetector:
+    """Autoencoder — unsupervised deep anomaly detection via reconstruction error."""
+
+    def __init__(self, input_dim: int, hidden_dim: int = 64, latent_dim: int = 16, device: str = "auto"):
+        if device == "auto":
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+        self.device = torch.device(device)
+        self.name = "autoencoder"
+        self.model = self._build_model(input_dim, hidden_dim, latent_dim)
+        self.model = self.model.to(self.device)
+
+    def _build_model(self, input_dim: int, hidden_dim: int, latent_dim: int) -> nn.Module:
+        class Autoencoder(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.encoder = nn.Sequential(
+                    nn.Linear(input_dim, hidden_dim),
+                    nn.ReLU(),
+                    nn.Linear(hidden_dim, latent_dim),
+                    nn.ReLU(),
+                )
+                self.decoder = nn.Sequential(
+                    nn.Linear(latent_dim, hidden_dim),
+                    nn.ReLU(),
+                    nn.Linear(hidden_dim, input_dim),
+                )
+
+            def forward(self, x):
+                return self.decoder(self.encoder(x))
+
+        return Autoencoder()
+
+    def fit(self, X: np.ndarray, epochs: int = 50, lr: float = 1e-3, batch_size: int = 32) -> dict:
+        """Train autoencoder to reconstruct normal data."""
+        self.model.train()
+        optimizer = torch.optim.Adam(self.model.parameters(), lr=lr)
+        criterion = nn.MSELoss()
+
+        X_tensor = torch.FloatTensor(X).to(self.device)
+        history = []
+
+        for epoch in range(epochs):
+            epoch_loss = 0.0
+            for i in range(0, len(X_tensor), batch_size):
+                batch = X_tensor[i : i + batch_size]
+                optimizer.zero_grad()
+                output = self.model(batch)
+                loss = criterion(output, batch)
+                loss.backward()
+                optimizer.step()
+                epoch_loss += loss.item()
+
+            history.append({"epoch": epoch + 1, "loss": epoch_loss / max(len(X_tensor) // batch_size, 1)})
+
+        return {"history": history}
+
+    @torch.no_grad()
+    def predict(self, X: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Anomaly score = reconstruction error (MSE)."""
+        self.model.eval()
+        X_tensor = torch.FloatTensor(X).to(self.device)
+        reconstructions = self.model(X_tensor)
+        errors = torch.mean((X_tensor - reconstructions) ** 2, dim=1).cpu().numpy()
+
+        # Normalize to [0, 1]
+        scores = (errors - errors.min()) / (errors.max() - errors.min() + 1e-8)
+
+        # Label as anomaly if error > threshold (mean + 2*std)
+        threshold = errors.mean() + 2 * errors.std()
+        labels = (errors > threshold).astype(int)
+
+        return scores, labels
+
+
+class RandomForestDetector:
+    """Random Forest — supervised anomaly detection (when labels exist)."""
+
+    def __init__(self, n_classes: int = 2, random_state: int = 42):
+        from sklearn.ensemble import RandomForestClassifier
+
+        self.model = RandomForestClassifier(
+            n_estimators=100,
+            random_state=random_state,
+            max_depth=10,
+        )
+        self.name = "random_forest"
+        self.n_classes = n_classes
+        self._feature_names = None
+
+    def fit(self, X: np.ndarray, y: np.ndarray, feature_names: list[str] = None) -> dict:
+        """Train on labeled data."""
+        self.model.fit(X, y)
+        self._feature_names = feature_names
+        train_acc = self.model.score(X, y)
+        return {"train_accuracy": train_acc}
+
+    def predict(self, X: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Predict anomaly labels and probabilities."""
+        probabilities = self.model.predict_proba(X)
+        predictions = self.model.predict(X)
+        # Anomaly score: probability of anomaly class (class 1)
+        if probabilities.shape[1] > 1:
+            scores = probabilities[:, 1]
+        else:
+            scores = probabilities[:, 0]
+        return scores, predictions
+
+    def feature_importance(self) -> Optional[np.ndarray]:
+        """Return feature importance."""
+        if self._feature_names:
+            return dict(zip(self._feature_names, self.model.feature_importances_))
+        return self.model.feature_importances_
+
+
+class LSTMDetector:
+    """LSTM — sequential anomaly detection for temporal data."""
+
+    def __init__(self, input_dim: int, hidden_dim: int = 64, n_layers: int = 2, device: str = "auto"):
+        if device == "auto":
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+        self.device = torch.device(device)
+        self.name = "lstm"
+        self.input_dim = input_dim
+
+        class LSTMModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.lstm = nn.LSTM(input_dim, hidden_dim, n_layers, batch_first=True)
+                self.fc = nn.Linear(hidden_dim, 1)
+                self.sigmoid = nn.Sigmoid()
+
+            def forward(self, x):
+                _, (hidden, _) = self.lstm(x)
+                return self.sigmoid(self.fc(hidden[-1]))
+
+        self.model = LSTMModel().to(self.device)
+
+    def fit(self, X: np.ndarray, y: np.ndarray, epochs: int = 20, lr: float = 1e-3, batch_size: int = 32) -> dict:
+        """Train LSTM on labeled sequential data.
+
+        X: (n_samples, window_size, n_features)
+        y: (n_samples,) labels
+        """
+        self.model.train()
+        optimizer = torch.optim.Adam(self.model.parameters(), lr=lr)
+        criterion = nn.BCELoss()
+
+        X_tensor = torch.FloatTensor(X).to(self.device)
+        y_tensor = torch.FloatTensor(y).to(self.device).unsqueeze(1)
+        history = []
+
+        for epoch in range(epochs):
+            epoch_loss = 0.0
+            for i in range(0, len(X_tensor), batch_size):
+                batch_x = X_tensor[i : i + batch_size]
+                batch_y = y_tensor[i : i + batch_size]
+                optimizer.zero_grad()
+                output = self.model(batch_x)
+                loss = criterion(output, batch_y)
+                loss.backward()
+                optimizer.step()
+                epoch_loss += loss.item()
+
+            history.append({"epoch": epoch + 1, "loss": epoch_loss / max(len(X_tensor) // batch_size, 1)})
+
+        return {"history": history}
+
+    @torch.no_grad()
+    def predict(self, X: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Predict anomaly scores for sequential data."""
+        self.model.eval()
+        X_tensor = torch.FloatTensor(X).to(self.device)
+        scores = self.model(X_tensor).squeeze().cpu().numpy()
+        labels = (scores > 0.5).astype(int)
+        return scores, labels
